@@ -1,0 +1,72 @@
+name: Sync published homepage
+
+on:
+  schedule:
+    - cron: '8,23,38,53 * * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/sync.yml
+      - .github/sync.py
+
+permissions:
+  contents: write
+  pages: write
+
+concurrency:
+  group: sync-homepage
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: main
+          sparse-checkout: .github
+
+      - name: Find the last successful upstream deployment
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          rev=$(gh api 'repos/peiguangjing/peiguangjing.github.io/actions/workflows/deploy.yml/runs?branch=master&status=success&per_page=1' --jq '.workflow_runs[0].head_sha')
+          [[ "$rev" =~ ^[a-f0-9]{40}$ ]]
+          echo "revision=$rev" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_EVENT_NAME" != schedule || ! -f site-version.txt || "$(cat site-version.txt)" != "$rev" ]]; then
+            echo "sync=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Mirror public files and adapt project URLs
+        if: steps.upstream.outputs.sync == 'true'
+        env:
+          REV: ${{ steps.upstream.outputs.revision }}
+        run: |
+          src="$RUNNER_TEMP/published-site"
+          git init --quiet "$src"
+          git -C "$src" fetch --depth=1 --no-tags https://github.com/peiguangjing/peiguangjing.github.io.git "$REV"
+          git -C "$src" checkout -q --detach FETCH_HEAD
+          git sparse-checkout set .github assets cv projects publications
+          python3 .github/sync.py "$src"
+          git add -A -- assets cv projects publications index.html 404.html lives.html member.html research.html recruit.html site-version.txt
+          if ! git diff --cached --quiet; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git commit -q -m "Sync peiguangjing.github.io at $REV"
+            git push origin HEAD:main
+          fi
+
+      # Bot pushes do not trigger branch-based Pages builds. Retry a missed build
+      # on the next scheduled check if the published revision still differs.
+      - name: Publish the mirrored site
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          live=$(curl -fsS --retry 2 --max-time 20 "https://zny-kizz.github.io/MMGLab/site-version.txt?run=$GITHUB_RUN_ID" || true)
+          if [[ "$live" != "$(cat site-version.txt)" || "$GITHUB_EVENT_NAME" != schedule ]]; then
+            gh api --method POST "repos/$GITHUB_REPOSITORY/pages/builds"
+          fi
